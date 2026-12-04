@@ -53,6 +53,8 @@ from collect import (  # noqa: E402
 )
 
 import logutil  # noqa: E402 - 同目录模块（board/ 已在 sys.path 上）
+from stuck_ai import badge as stuck_badge  # noqa: E402 - 空转标志文案（纯函数）
+from stuck_ai import start_judge_thread  # noqa: E402 - Pi 判读后台线程
 
 AGENT_COLUMNS = (
     ("blocked", "ACTION", "待确认", "等待你确认 / 输入"),
@@ -995,6 +997,7 @@ class Board:
 
         stats = (
             ("blocked", counts.get("blocked", 0), "待确认"),
+            ("blocked", counts.get("stuck", 0), "空转"),
             ("working", counts.get("working", 0), "执行中"),
             ("working", counts.get("background", 0), "后台"),
             ("settled", counts.get("idle", 0), "空闲"),
@@ -1189,17 +1192,30 @@ class Board:
         if workspace:
             _write(self.stdscr, y + 1, x + width - 2 - _width(workspace), workspace, attr=muted_attr)
 
-        # 行2：进展阶段 + 执行标题
-        phase = item.get("activity_phase") or "当前进展"
-        activity_title = item.get("activity_title") or ""
-        line2 = f"▸ {phase} · {_plain(activity_title)}" if activity_title else f"▸ {phase}"
-        _write(self.stdscr, y + 2, x + 2, line2, width - 4, status_attr)
+        # 行2：进展阶段 + 执行标题；Pi 已判空转的卡片，这行改成红色空转标志 + 原因
+        stuck_text, stuck_kind = stuck_badge(item)
+        if stuck_kind == "stuck":
+            _write(
+                self.stdscr,
+                y + 2,
+                x + 2,
+                stuck_text,
+                width - 4,
+                curses.color_pair(P_CARD_BLOCKED) | curses.A_BOLD,
+            )
+        else:
+            phase = item.get("activity_phase") or "当前进展"
+            activity_title = item.get("activity_title") or ""
+            line2 = f"▸ {phase} · {_plain(activity_title)}" if activity_title else f"▸ {phase}"
+            _write(self.stdscr, y + 2, x + 2, line2, width - 4, status_attr)
 
-        # 行3：状态 / 最后活动多久前 + pane
+        # 行3：状态 / 最后活动多久前 + pane；规则筛出但 Pi 还没判的，尾巴标“◌ 待判”
         status = item.get("status_label") or ""
         age = _ago(item.get("last_active_label") or item.get("quiet_label") or "")
         tool = item.get("activity_tool") or (item.get("family") or "")
         state_text = f"{status}{f' · {age}' if age else ''} · {tool.upper()}"
+        if stuck_kind == "pending":
+            state_text += " · ◌ 待判"
         _write(self.stdscr, y + 3, x + 2, state_text, width - 4, muted_attr)
         pane = item.get("pane_id") or ""
         pane_room = width - 5 - _width(_fit(state_text, width - 4))
@@ -1985,12 +2001,14 @@ def main(stdscr: curses.window) -> None:
     start_version_check()  # 缓存过期时后台查一次，第一帧不等网络
     feed = SnapshotFeed()
     feed.start()
+    judge = start_judge_thread(feed.latest)  # Pi 判读在独立线程里跑，不占快照热路径
     board = Board(stdscr, feed)
     board.refresh(force=True)
     board.selected_item()
     try:
         run_board(stdscr, board)
     finally:
+        judge.stop()
         feed.stop()
 
 

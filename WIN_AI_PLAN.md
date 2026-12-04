@@ -1,7 +1,7 @@
 # herdr-portal-win: Windows TUI + AI 停滞检测改造计划
 
 上游：`loofare/herdr-portal` v1.3.0，MIT，2026-11-18 更新，7★。
-本仓库：`Yyu-ang/herdr-portal`（fork），分支 `win-tui`。
+本仓库：`Yyu-ang/herdr-portal`（fork），分支 `win-tui`（Windows TUI）→ `stuck-pi`（Pi 判空转）。
 
 ## 范围（2026-12-04 用户定）：只做 TUI，不要 Web
 
@@ -71,30 +71,69 @@
 | `ESCDELAY` 环境变量 | `board/tui.py` `__main__` | ncurses/PDCurses 都认，无需改 |
 | 数据主路 `HERDR_BIN_PATH` | `board/collect.py` `run_herdr()` | 不用改，herdr 注入的路径在 Windows 上同样可用 |
 
-## AI 判“停在半路”设计（规则先行，AI 只判可疑项；TUI 内展示）
+## AI 判“停在半路”设计（已实现，分支 `stuck-pi`）
 
-新状态 `stuck`，不替换原有五态，只在 TUI 里叠加一列/一标：
+不替换原有五态，只给每个 agent item 叠加 `stuck_state`（`stuck` / `pending` / `ok`）：
 
-- 规则筛（零模型成本）：`blocked` 超阈值；`working` 但 pane 静默超阈值；`idle/done` 但尾部输出含
-  提问/报错/未完成标记；主 agent idle/done 但 `background_running()` 显示子代理还在跑——后者不算 stuck，
-  算“未收尾”，单独标。
-- AI 判（只对筛出的可疑会话）：读 `pane read` 尾部 + `read_session_extra()` 的会话摘要，
-  判三类：等你输入 / 出错卡住 / 任务未完但 agent 已停。输出一句话原因 + 建议动作（回消息/重跑/忽略），
-  只读不自动发消息。
-- 展示：TUI 加 `stuck` 列置顶（或在 waiting 列前），项目按 workspace 分组。
+- 规则筛（零模型成本，`board/collect.py::rule_suspect()`）：`blocked` 且静默超 10 分钟；
+  `working` 但 pane 静默超 15 分钟；`idle/done` 但尾部输出含报错/提问/未完成标记。
+  主 agent idle/done 但 `background_running()` 显示子代理还在跑——不算 stuck（是“未收尾”，
+  且 revision 还在动、静默计时本身就不会涨）。阈值走环境变量
+  `STUCK_BLOCKED_SECONDS`（默认 600）、`STUCK_WORKING_QUIET_SECONDS`（默认 900）。
+- Pi 判（只对筛出的可疑会话，`board/stuck_ai.py`）：见下节。
+- 展示（`board/tui.py`）：Pi 已判空转的卡片排到本列顶部，行 2 改成红色
+  `◉ 空转 · 原因`；规则筛出但 Pi 还没判的排在其次，行 3 尾巴标 `◌ 待判`，
+  绝不冒充 Pi 结论；表头多一颗红色 `空转 NN` 计数。`collect()` 的 counts 也多
+  `stuck` / `stuck_pending` 两个数。
+
+### Pi 调用方式（实查官方文档，本机无 Pi）
+
+出处：earendil-works/pi 仓库 `packages/coding-agent/docs/cli.md`（2026-12-04 核实，
+本机 `pi` 命令不存在，以文档为准；用户 Pi 1.6.0，文档为当前 main 版，flag 若有出入
+以 `pi --help` 为准，调用失败时静默降级，见下）：
+
+```text
+pi --print --no-session --no-tools --no-approve "<提示词>"
+# -p/--print：跑一次提示词，最终回答写 stdout 后退出（auto-selected when stdin piped）
+# --no-session：内存会话，不落盘，不污染用户的 Pi 会话
+# --no-tools：全部内置工具禁用，Pi 只能读提示词里的文本，不能动机器
+# --no-approve：忽略项目信任配置，不加载项目本地资源
+```
+
+- 输入：只用看板已有的快照字段（agent、herdr 状态、静默分钟数、当前阶段/标题、
+  规则筛原因、最近输出尾部最多 2000 字），不另读屏幕、不读全会话文件。
+- 输出：要求 Pi 只输出一个 JSON 对象 `{"stuck": bool, "kind": "...", "reason": "..."}`，
+  kind 只认 `waiting_input`（等你输入）/ `error`（出错卡住）/ `idle_unfinished`（空转未完）；
+  解析失败（无 JSON、kind 不在白名单、stuck 不是布尔值）就丢弃该次结论、保留规则筛结果。
+- 可配置（环境变量）：`PI_BIN`（默认 `pi`）、`STUCK_PI_TIMEOUT`（默认 120 秒）、
+  `STUCK_PI_MODEL` / `STUCK_PI_PROVIDER` / `STUCK_PI_THINKING`（默认不指定，走 Pi 自身默认模型）、
+  `STUCK_PI_ENABLED`（默认 1，设 0 关掉 Pi 判读，只留规则筛）。
+- 节流与缓存：同一 pane 内容指纹（pane_id + 状态 + 标题 + 最近输出的 SHA1）没变不重复调 Pi；
+  后台线程每 30 秒（`STUCK_PI_INTERVAL_SECONDS`）扫一次，每轮最多判 2 个
+  （`STUCK_PI_MAX_PER_CYCLE`），先触发的先判；结论有效期 15 分钟（`STUCK_PI_TTL_SECONDS`），
+  过期或内容变了就重新排队。
+- 状态文件：`stuck.json`，Windows 走 `%LOCALAPPDATA%/herdr-portal/stuck.json`，
+  macOS/Linux 走 `~/.local/state/herdr-portal/stuck.json`（即 `logutil.runtime_dir()`），
+  与 `colors.json` 同一套磁盘收敛做法（原子替换写）。
+- 降级行为：找不到 Pi、超时、非零退出、输出解析失败，一律静默降级——不报错、不阻塞看板，
+  规则筛结果照常展示（标“待判”）；`collect()` 本身绝不调 Pi，判读只在 TUI 的独立守护线程里跑，
+  Pi 一次调用几十秒也不会卡住 1Hz 的快照热路径。
+- 绝不自动向 agent 发消息、不自动关 pane；Pi 判读用 `--no-tools`，连读文件都做不了。
 
 ## 施工顺序（TUI-only）
 
-1. ✅ Windows TUI 最小可用路径（本分支 `win-tui`）：curses 条件导入、ps1 启动、manifest 平台、
+1. ✅ Windows TUI 最小可用路径（分支 `win-tui`）：curses 条件导入、ps1 启动、manifest 平台、
    路径回退、macOS 专属调用短路。——本机只做了 `py_compile` + 单元测试，见下节。
-2. 再做 `stuck` 规则层 + `collect()` 透出 `stuck` 字段和原因，TUI 展示。
-3. 再接 AI 判读（本地模型/用户指定的 agent，只读可疑会话尾部）。
-4. 不做 Web 大屏、不做 daemon Windows 化（已出范围）。
+2. ✅ `stuck` 规则层 + Pi 判读 + TUI 红标（分支 `stuck-pi`）：`board/stuck_ai.py` 新建，
+   `collect()` 透出 `stuck_state/kind/reason/since`，TUI 打标置顶，测试 26 个新增（假 Pi 脚本）。
+3. 不做 Web 大屏、不做 daemon Windows 化（已出范围）。
 
 ## 验证
 
-- 本机（Linux）已跑：`python3 -m py_compile board/*.py`、`python3 -m unittest discover -s tests`。
-- **未在 Windows 上跑过，以下全部待用户 Windows 真机验证（herdr TUI 0.9.3）：**
+- 本机（Linux）已跑：`python3 -m py_compile board/*.py`、`python3 -m unittest discover -s tests`——
+  53 个测试全过（原 27 个无回归 + `tests/test_stuck.py` 新增 26 个，全部用假 Pi 脚本测，
+  不调真 Pi、不碰真 herdr 会话）。
+- **未在 Windows 上跑过，以下全部待用户 Windows 真机验证（herdr TUI 0.9.3 + Pi 1.6.0）：**
   1. `py -m pip install windows-curses` 后，`herdr plugin link` 本仓库，`herdr server reload-config`，
      `Ctrl+B A`（已改绑 `herdr-portal.open-board-win`）能打开看板。
   2. 看板三列正常刷新；`Enter` 跳转、`Q` 退出、`N`/`s`/`E`/`X`/`M`/`U` 可用；鼠标点选可用或静默退回键盘。
@@ -102,6 +141,12 @@
   4. `%LOCALAPPDATA%\herdr-portal`、`%LOCALAPPDATA%\herdr-portal\cache` 正常生成文件。
   5. idle 的 PowerShell/cmd pane 在释放闲置里被识别为静止 shell；看板自身 pane 不被回收。
   6. `herdr plugin install Yyu-ang/herdr-portal`（GitHub 安装）路径是否跑通，或只用 `link`。
+  7. Pi 判读真机验证：`pi --print --no-session --no-tools --no-approve "hi"` 在 Windows 上
+     能一次跑完退出（注意 stdin 要关掉，否则 Pi 会等输入）；看板里规则筛出的可疑会话在
+     30 秒内出现 `◌ 待判`，Pi 判完后变成红色 `◉ 空转 · 原因`（或恢复正常），
+     `%LOCALAPPDATA%\herdr-portal\stuck.json` 有写入；Pi 未装/调用失败时看板不报错、
+     只显示“待判”。
+  8. TUI 红标显示效果：空转卡片是否排到本列顶部、原因一行是否截断正常、表头“空转”计数是否对得上。
 
 ## 不做的事
 

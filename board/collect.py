@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from logutil import note  # noqa: E402 - 同目录模块（board/ 已在 sys.path 上）
+from stuck_ai import merge_verdicts  # noqa: E402 - Pi 判读结论合并（只读 stuck.json）
 
 HERDR_BIN = os.environ.get("HERDR_BIN_PATH", "herdr")
 
@@ -88,6 +89,69 @@ PORTAL_MARKERS = ("board/tui.py", "board/server.py", "board/daemon.py")
 CLEANUP_THRESHOLDS = (0, 300, 1800, 7200)
 CLEANUP_THRESHOLD_LABELS = {0: "不限", 300: "5m", 1800: "30m", 7200: "2h"}
 DEFAULT_CLEANUP_IDLE = 1800
+
+# ---------- 空转停滞 · 规则筛（零模型成本，Pi 只判筛出的可疑项） ----------
+# 阈值（秒），环境变量可覆盖；改动后重启看板生效。
+STUCK_BLOCKED_SECONDS = int(os.environ.get("STUCK_BLOCKED_SECONDS") or 600)
+STUCK_WORKING_QUIET_SECONDS = int(os.environ.get("STUCK_WORKING_QUIET_SECONDS") or 900)
+
+# idle/done 的尾部输出出现这些词，大概率是“停了但没做完”：报错、提问、未完成标记。
+# 只做规则筛、不做最终结论——最终结论只认 Pi（见 stuck_ai.py），误报只会多一次 Pi 判读。
+_STUCK_ERROR_RE = re.compile(
+    r"error|failed|failure|traceback|exception|timed?\s*out|timeout|panic|fatal"
+    r"|permission denied|rate limit|exited with|报错|失败|异常|超时|权限不足|被拒绝",
+    re.IGNORECASE,
+)
+_STUCK_QUESTION_RE = re.compile(
+    r"\[y/n\]|\(y/n\)|press enter|continue\?|shall i|should i|do you want|waiting for"
+    r"|approve|confirm|是否继续|是否确认|请确认|需要你|等你|你来决定",
+    re.IGNORECASE,
+)
+_STUCK_UNFINISHED_RE = re.compile(
+    r"\bTODO\b|\bFIXME\b|not (yet )?(done|finished|complete)|incomplete|half[- ]done|未完成|待办|待续|未做完",
+    re.IGNORECASE,
+)
+
+
+def rule_suspect(item: dict[str, Any], now: float) -> dict[str, Any] | None:
+    """规则筛：返回可疑原因，或 None。
+
+    触发条件（满足其一即为可疑，交给 Pi 判读；最终结论只认 Pi）：
+    - blocked 且静默超 10 分钟：等确认等太久；
+    - working 但 pane 静默超 15 分钟：还在“执行中”，终端却不动了；
+    - idle/done 但尾部输出含报错 / 提问 / 未完成标记：停了，但尾巴没收干净。
+    不触发：普通窗口 pane；主 agent idle/done 但子代理还在跑（background_running），
+    那是“未收尾”不是空转，且 revision 还在动、静默计时本身就不会涨。
+    """
+    if item.get("kind") != "agent":
+        return None
+    if int(item.get("background_running") or 0):
+        return None
+    status = item.get("status") or ""
+    quiet = int(item.get("quiet_seconds") or 0)
+    since = item.get("quiet_since") or item.get("last_active") or now
+    if status == "blocked" and quiet >= STUCK_BLOCKED_SECONDS:
+        return {
+            "kind": "waiting_input",
+            "reason": f"等确认超 {STUCK_BLOCKED_SECONDS // 60} 分钟",
+            "since": since,
+        }
+    if status == "working" and quiet >= STUCK_WORKING_QUIET_SECONDS:
+        return {
+            "kind": "idle_unfinished",
+            "reason": f"执行中但静默超 {STUCK_WORKING_QUIET_SECONDS // 60} 分钟",
+            "since": since,
+        }
+    if status in {"idle", "done"}:
+        tail = str(item.get("last_output") or item.get("preview") or "")
+        if _STUCK_QUESTION_RE.search(tail):
+            return {"kind": "waiting_input", "reason": "已停但尾部在提问", "since": since}
+        if _STUCK_ERROR_RE.search(tail):
+            return {"kind": "error", "reason": "已停且尾部有报错", "since": since}
+        if _STUCK_UNFINISHED_RE.search(tail):
+            return {"kind": "idle_unfinished", "reason": "已停但尾部标了未完成", "since": since}
+    return None
+
 
 _activity: dict[str, dict[str, Any]] = {}
 
@@ -837,6 +901,8 @@ def _fingerprint(snapshot: dict[str, Any]) -> str:
             "tokens_out": item.get("tokens_out"),
             "revision": item.get("revision"),
             "color_slot": item.get("color_slot"),
+            "stuck_state": item.get("stuck_state"),
+            "stuck_reason": item.get("stuck_reason"),
         }
         for item in snapshot.get("items") or []
     ]
@@ -885,6 +951,12 @@ def collect() -> dict[str, Any]:
             item["quiet_since"] = since
             item["quiet_seconds"] = int(max(0.0, now - since)) if since else 0
             item["quiet_label"] = human_age(since, now)
+    # 空转停滞：先规则筛（零模型成本），再把 stuck.json 里 Pi 的结论合并进来。
+    # Pi 判读本身不在 collect() 里跑——它在 TUI 的后台线程里（见 stuck_ai.py），
+    # 否则一次几十秒的 Pi 调用会把 1Hz 的快照热路径卡住。
+    for item in items:
+        item["stuck_rule"] = rule_suspect(item, now)
+    merge_verdicts(items, now)
     assign_color_slots(items, now)
     counts = {
         "blocked": 0,
@@ -896,12 +968,18 @@ def collect() -> dict[str, Any]:
         "windows": 0,
         "agents": 0,
         "total": len(items),
+        "stuck": 0,  # Pi 已判空转
+        "stuck_pending": 0,  # 规则筛出、Pi 还没判
     }
     for item in items:
         if item["kind"] == "window":
             counts["windows"] += 1
         else:
             counts["agents"] += 1
+            if item.get("stuck_state") == "stuck":
+                counts["stuck"] += 1
+            elif item.get("stuck_state") == "pending":
+                counts["stuck_pending"] += 1
             if item.get("background_running"):
                 counts["background"] += 1
             elif item["status"] in counts:
@@ -912,6 +990,14 @@ def collect() -> dict[str, Any]:
         "settled": [item for item in items if item["column"] in {"idle", "done"}],
         "window": [item for item in items if item["column"] == "window"],
     }
+    # 空转的卡片排到本列顶部（Pi 已判的在前，待判的其次），其余保持 pane_id 顺序。
+    for column_items in columns.values():
+        column_items.sort(
+            key=lambda it: (
+                0 if it.get("stuck_state") == "stuck" else 1 if it.get("stuck_state") == "pending" else 2,
+                _pane_order_key(it),
+            )
+        )
     spaces: dict[str, dict[str, Any]] = {}
     for workspace in snapshot.get("workspaces") or []:
         wid = workspace.get("workspace_id")
@@ -1002,6 +1088,8 @@ def _collect_once() -> dict[str, Any]:
                 "windows": 0,
                 "agents": 0,
                 "total": 0,
+                "stuck": 0,
+                "stuck_pending": 0,
             },
             "items": [],
             "columns": {"blocked": [], "working": [], "settled": [], "window": []},
