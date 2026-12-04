@@ -21,8 +21,19 @@ _sink: IO[str] | None = None
 
 
 def runtime_dir() -> Path:
-    """token / pid / 日志 / 状态所在的运行时目录（daemon、server、TUI 共用一套默认值）。"""
-    return Path(os.environ.get("HERDR_PORTAL_RUNTIME", Path.home() / ".local/state/herdr-portal"))
+    """token / pid / 日志 / 状态所在的运行时目录（daemon、server、TUI 共用一套默认值）。
+
+    Windows：`%LOCALAPPDATA%\\herdr-portal`（`~/.local/state` 在 Windows 上不存在）。
+    """
+    override = os.environ.get("HERDR_PORTAL_RUNTIME")
+    if override:
+        return Path(override)
+    if sys.platform == "win32":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            return Path(local_app_data) / "herdr-portal"
+        return Path.home() / "AppData" / "Local" / "herdr-portal"
+    return Path.home() / ".local" / "state" / "herdr-portal"
 
 
 def enabled() -> bool:

@@ -10,7 +10,10 @@
 
 from __future__ import annotations
 
-import curses
+try:
+    import curses
+except ImportError:  # Windows 标准库没有 curses，需 pip install windows-curses
+    curses = None  # type: ignore[assignment]
 import os
 import re
 import signal
@@ -1882,10 +1885,14 @@ def _init_colors() -> None:
                 pass
 
 
-_CLICK_MASK = (
-    curses.BUTTON1_PRESSED | curses.BUTTON1_RELEASED | curses.BUTTON1_CLICKED | curses.BUTTON1_DOUBLE_CLICKED
-)
-_DOUBLE_CLICK = curses.BUTTON1_DOUBLE_CLICKED
+if curses is not None:
+    _CLICK_MASK = (
+        curses.BUTTON1_PRESSED | curses.BUTTON1_RELEASED | curses.BUTTON1_CLICKED | curses.BUTTON1_DOUBLE_CLICKED
+    )
+    _DOUBLE_CLICK = curses.BUTTON1_DOUBLE_CLICKED
+else:  # Windows 且未装 windows-curses：启动时即报错退出，这里只是让模块能 import
+    _CLICK_MASK = 0
+    _DOUBLE_CLICK = 0
 
 
 def _enable_mouse() -> None:
@@ -2076,7 +2083,17 @@ def run_board(stdscr: curses.window, board: Board) -> None:
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+    if curses is None:  # Windows：标准库没有 curses
+        print(
+            "herdr-portal TUI 需要 curses：Windows 上请先执行 "
+            "py -m pip install windows-curses（Python 3.9+），再重新打开看板。",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    try:
+        signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+    except (ValueError, OSError):
+        pass  # Windows 只支持 SIGINT/SIGTERM/SIGBREAK，装不上也不影响看板
     _setup_debug_log()
     os.environ.setdefault("ESCDELAY", "25")
     curses.wrapper(main)

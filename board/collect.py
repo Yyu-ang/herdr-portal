@@ -77,8 +77,10 @@ BACKGROUND_FRESH_SECONDS = 600
 # ---------- 闲置回收（Reclaim） ----------
 
 # 只有前台进程全是这些「静止 shell」的窗口 pane 才可能被回收。
+# Windows 的 cmd / powershell / pwsh 同样是静止 shell（其余同 macOS/Linux）。
 SHELL_NAMES = frozenset(
-    {"sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "nu", "xonsh", "elvish", "login"}
+    {"sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "nu", "xonsh", "elvish", "login",
+     "cmd", "powershell", "pwsh"}
 )
 # 看板自身所在的 pane 永远不回收（否则会把自己关掉）。
 PORTAL_MARKERS = ("board/tui.py", "board/server.py", "board/daemon.py")
@@ -153,8 +155,11 @@ def relative_home(path: str | None) -> str:
     home = str(Path.home())
     if path == home:
         return "~"
-    if path.startswith(home + "/"):
-        return "~" + path[len(home) :]
+    # Windows 路径用反斜杠：先统一成斜杠再比对，macOS/Linux 行为不变。
+    normalized = path.replace("\\", "/")
+    home_slash = home.replace("\\", "/")
+    if normalized.startswith(home_slash + "/"):
+        return "~" + normalized[len(home_slash):]
     return path
 
 
@@ -1058,6 +1063,10 @@ TERMINAL_APPS = {
 
 def _process_table() -> dict[int, tuple[int, str]]:
     table: dict[int, tuple[int, str]] = {}
+    if os.name == "nt":
+        # Windows 没有 `ps`；这张表只用来找承载 Herdr 的终端 App（macOS 功能），
+        # Windows 上直接返回空表，bring_herdr_to_front() 会静默跳过。
+        return table
     try:
         raw = subprocess.run(
             ["ps", "-axo", "pid=,ppid=,comm="],
@@ -1113,6 +1122,9 @@ def _find_terminal_app() -> tuple[str, int] | None:
 def bring_herdr_to_front() -> bool:
     """把承载 Herdr 的终端窗口带到前台。"""
     if os.environ.get("HERDR_PORTAL_NO_FRONT") == "1":
+        return False
+    if os.name == "nt":
+        # `open -a` / osascript 都是 macOS 专属；Windows 上 Herdr 终端本身已在前台。
         return False
     found = _find_terminal_app()
     if not found:
@@ -1175,6 +1187,11 @@ def _state_dir() -> Path:
     base = os.environ.get("HERDR_PORTAL_STATE_DIR")
     if base:
         return Path(base)
+    if os.name == "nt":  # Windows：没有 ~/.cache，用 %LOCALAPPDATA%
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            return Path(local_app_data) / "herdr-portal" / "cache"
+        return Path.home() / "AppData" / "Local" / "herdr-portal" / "cache"
     return Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "herdr-portal"
 
 
@@ -1272,12 +1289,15 @@ def _foreground_summary(info: dict[str, Any] | None) -> tuple[list[str], str, bo
     processes = (info or {}).get("foreground_processes") or []
     names: list[str] = []
     for process in processes:
-        name = str(process.get("argv0") or process.get("name") or "").rsplit("/", 1)[-1]
+        # Windows：argv0 可能是 C:\...\\powershell.exe，先统一分隔符、去 .exe 后缀。
+        name = str(process.get("argv0") or process.get("name") or "").replace("\\", "/").rsplit("/", 1)[-1]
+        if name.lower().endswith(".exe"):
+            name = name[:-4]
         if name.startswith("-"):
             name = name[1:]
         if name:
             names.append(name)
-    shell_only = bool(names) and all(name in SHELL_NAMES for name in names)
+    shell_only = bool(names) and all(name.lower() in SHELL_NAMES for name in names)
     label = " · ".join(dict.fromkeys(names)) if names else "无前台进程"
     return names, label, shell_only
 
@@ -1288,7 +1308,7 @@ def _is_portal_pane(info: dict[str, Any] | None) -> bool:
             str(part)
             for part in (process.get("cmdline"), process.get("argv0"), *(process.get("argv") or []))
             if part
-        )
+        ).replace("\\", "/")  # Windows 命令行是反斜杠，标记里写的是斜杠
         if any(marker in blob for marker in PORTAL_MARKERS):
             return True
     return False
