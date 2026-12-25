@@ -41,7 +41,9 @@ const $ = (id) => document.getElementById(id);
 
 const TOKEN_KEY = "herdr-portal-token";
 
-// token 只出现在首次打开的 URL 上（open-web.sh 带过来）：存进 sessionStorage 后立刻从地址栏抹掉。
+// token 只出现在首次打开的 URL fragment 上（open-web.sh 带过来）：fragment 不会发给服务端，
+// 不进访问日志、不进 Referer。读一次存 sessionStorage 后立刻从地址栏抹掉。
+// 仍兼容旧的 ?token= 查询参数（历史书签/手动打开），但新链接一律用 #token=。
 function readToken() {
   let stored = "";
   try {
@@ -49,17 +51,25 @@ function readToken() {
   } catch {
     stored = ""; // 隐私模式 / 禁用存储：本次页面会话继续用 URL 里那一份
   }
-  if (!urlParams.has("token")) return stored;
-  const fromUrl = urlParams.get("token") || "";
+  const hashParams = new URLSearchParams(location.hash.replace(/^#/, ""));
+  const fromUrl = hashParams.get("token") || urlParams.get("token") || "";
+  if (!fromUrl) return stored;
   try {
     sessionStorage.setItem(TOKEN_KEY, fromUrl);
   } catch {
     stored = fromUrl;
   }
+  // 抹掉地址栏里的 token：hash 与 query 都清，避免任何一份留在历史/复制链接里
   const rest = new URLSearchParams(urlParams);
   rest.delete("token");
+  hashParams.delete("token");
   const query = rest.toString();
-  history.replaceState(null, "", location.pathname + (query ? `?${query}` : "") + location.hash);
+  const hash = hashParams.toString();
+  history.replaceState(
+    null,
+    "",
+    location.pathname + (query ? `?${query}` : "") + (hash ? `#${hash}` : ""),
+  );
   return stored || fromUrl;
 }
 

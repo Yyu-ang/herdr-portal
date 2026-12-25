@@ -13,14 +13,15 @@ if ! python3 "$root/board/daemon.py" start; then
   exit 1
 fi
 
-# /api/* 需要 token：读出来带进 URL（前端读一次就存 sessionStorage、把地址栏里的抹掉）
+# /api/* 需要 token：用 URL fragment（#token=）带进页面——fragment 不会发给服务端，
+# 不进访问日志、不进 Referer；前端读一次就存 sessionStorage 并把地址栏抹掉。
 token=""
 if [ -r "$runtime/token" ]; then
   IFS= read -r token < "$runtime/token" || token=""
 fi
 open_url="$url"
 if [ -n "$token" ]; then
-  open_url="${url}?token=${token}"
+  open_url="${url}#token=${token}"
 fi
 
 if [ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]; then
