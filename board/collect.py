@@ -127,8 +127,11 @@ def run_herdr(*args: str, timeout: float = 4.0, allow_empty: bool = False) -> di
         payload = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"herdr {' '.join(args)} returned non-JSON") from exc
-    if completed.returncode != 0 and "error" in payload:
-        raise RuntimeError(payload["error"].get("message", raw[:200]))
+    if isinstance(payload, dict) and payload.get("error"):
+        error = payload["error"]
+        raise RuntimeError(error.get("message", "herdr error") if isinstance(error, dict) else "herdr error")
+    if completed.returncode != 0:
+        raise RuntimeError(f"herdr exited with status {completed.returncode}")
     return payload
 
 
@@ -1005,6 +1008,13 @@ def _collect_once() -> dict[str, Any]:
         }
 
 
+class DeliveryUnknown(RuntimeError):
+    def __init__(self, stage: str):
+        self.stage = stage
+        detail = {"text": "文字是否已输入未知，尚未发送回车", "enter": "已输入文字，回车结果未知", "prompt": "提交结果未知"}
+        super().__init__(detail[stage] + "。请检查原窗格，勿直接重发。")
+
+
 def send_text(pane_id: str, text: str) -> dict[str, Any]:
     """Deliver text from the web portal into an agent pane.
 
@@ -1030,14 +1040,20 @@ def send_text(pane_id: str, text: str) -> dict[str, Any]:
     if item["kind"] != "agent":
         raise RuntimeError("该 Pane 不是 Agent，网页端暂只支持向 Agent 发送文字")
 
-    if item["status"] in {"blocked", "idle", "done"}:
-        run_herdr("agent", "prompt", pane_id, message, timeout=20)
-        return {"path": "prompt", "agent": item["agent_label"], "title": item["title"]}
+    stage = "prompt"
+    try:
+        if item["status"] in {"blocked", "idle", "done"}:
+            run_herdr("agent", "prompt", pane_id, message, timeout=20)
+            return {"path": "prompt", "agent": item["agent_label"], "title": item["title"]}
 
-    # herdr 的 pane send-text / send-keys 成功时不打印任何东西（exit 0），
-    # 不带 allow_empty 会被 run_herdr 当成失败，文字已经送进 pane 却报错、enter 也不会按下去。
-    run_herdr("pane", "send-text", pane_id, message, timeout=10, allow_empty=True)
-    run_herdr("pane", "send-keys", pane_id, "enter", timeout=10, allow_empty=True)
+        # Successful pane commands can have empty stdout.
+        stage = "text"
+        run_herdr("pane", "send-text", pane_id, message, timeout=10, allow_empty=True)
+        stage = "enter"
+        run_herdr("pane", "send-keys", pane_id, "enter", timeout=10, allow_empty=True)
+    except (OSError, subprocess.SubprocessError, RuntimeError, UnicodeError):
+        # A CLI exception may contain the original prompt in argv.
+        raise DeliveryUnknown(stage) from None
     return {"path": "keys", "agent": item["agent_label"], "title": item["title"]}
 
 

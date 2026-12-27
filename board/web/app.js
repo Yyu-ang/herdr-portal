@@ -23,6 +23,7 @@ const state = {
   family: "all",
   selected: null, // { pane_id, title, agent_label, kind }
   sending: false,
+  deliveryWarning: null,
   outputKey: null,
   lastViewKey: null,
   lastFingerprint: null,
@@ -463,7 +464,9 @@ function syncComposer() {
   } else if (!state.sending) {
     input.disabled = false;
     $("composer-send").disabled = false;
-    setHint(`将直接输入到 ${target} 的终端 · 支持粘贴多行文字`);
+    if (state.deliveryWarning?.pane === item.pane_id) {
+      setHint(state.deliveryWarning.text, "err");
+    } else setHint(`将直接输入到 ${target} 的终端 · 支持粘贴多行文字`);
   }
   updateOutput(item);
 }
@@ -527,6 +530,7 @@ async function sendMessage() {
   const text = $("composer-input").value;
   if (!text.trim()) return;
 
+  state.deliveryWarning = null;
   state.sending = true;
   $("composer-send").disabled = true;
   $("composer-input").disabled = true;
@@ -538,12 +542,18 @@ async function sendMessage() {
       body: JSON.stringify({ pane_id: item.pane_id, text }),
     });
     const payload = await res.json();
+    if (payload.delivery_state === "delivery_unknown") {
+      state.deliveryWarning = { pane: item.pane_id, text: payload.error };
+      setHint(payload.error, "err");
+      return;
+    }
     if (!res.ok || payload.ok === false) throw new Error(payload.error || `HTTP ${res.status}`);
     $("composer-input").value = "";
     autosize();
     setHint(`✓ 已发送 · ${payload.result?.path === "prompt" ? "已作为新输入提交" : "已模拟键盘输入"}`);
   } catch (err) {
-    setHint(`✗ 发送失败 · ${err.message}`, "err");
+    state.deliveryWarning = { pane: item.pane_id, text: "请先检查原窗格再决定是否重发 · " + err.message };
+    setHint(state.deliveryWarning.text, "err");
   } finally {
     state.sending = false;
     $("composer-input").disabled = false;
@@ -907,7 +917,13 @@ $("composer-input").addEventListener("keydown", (event) => {
   }
 });
 
-$("composer-input").addEventListener("input", autosize);
+$("composer-input").addEventListener("input", () => {
+  if (state.deliveryWarning?.pane === state.selected?.pane_id) {
+    state.deliveryWarning = null;
+    syncComposer();
+  }
+  autosize();
+});
 
 $("composer-send").addEventListener("click", sendMessage);
 
