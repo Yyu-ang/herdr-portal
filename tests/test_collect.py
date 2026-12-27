@@ -307,6 +307,39 @@ class TestSendText(CollectTestCase):
             ],
         )
 
+    def test_uncertain_delivery_is_never_replayed(self):
+        for status, stage, calls in [("idle", "prompt", 1), ("working", "text", 1), ("working", "enter", 2)]:
+            with self.subTest(stage=stage), mock.patch.object(
+                collect, "collect", return_value=self.snapshot(status)
+            ), mock.patch.object(collect, "run_herdr", side_effect=[{}] * (calls - 1) + [
+                collect.subprocess.TimeoutExpired(["herdr", "secret"], 10)
+            ]) as runner:
+                with self.assertRaises(collect.DeliveryUnknown) as caught:
+                    collect.send_text("wD:p1", "secret")
+                self.assertEqual(caught.exception.stage, stage)
+                self.assertNotIn("secret", str(caught.exception))
+                self.assertEqual(runner.call_count, calls)
+
+    def test_failed_text_command_does_not_send_enter(self):
+        import io
+        import server
+
+        handler = mock.Mock(path="/api/send")
+        body = b'{"pane_id":"wD:p1","text":"secret"}'
+        handler.headers = {"Content-Length": str(len(body))}
+        handler.rfile = io.BytesIO(body)
+        with mock.patch.object(collect, "collect", return_value=self.snapshot("working")), mock.patch.object(
+            collect.subprocess, "run", return_value=mock.Mock(returncode=1, stdout="{}", stderr="")
+        ) as run:
+            server.Handler.do_POST(handler)
+        run.assert_called_once()
+        status, data = handler._json.call_args.args
+        self.assertEqual(status, 409)
+        self.assertEqual(data["delivery_state"], "delivery_unknown")
+        self.assertEqual(data["stage"], "text")
+        self.assertFalse(data["retryable"])
+        self.assertNotIn("secret", str(data))
+
     def test_empty_message_is_rejected_before_any_call(self):
         with mock.patch.object(collect, "run_herdr") as runner:
             with self.assertRaises(ValueError):

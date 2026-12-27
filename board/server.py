@@ -23,6 +23,7 @@ import logutil  # noqa: E402 - 同目录模块（board/ 已在 sys.path 上）
 
 from collect import (  # noqa: E402
     DEFAULT_CLEANUP_IDLE,
+    DeliveryUnknown,
     cleanup_apply,
     cleanup_scan,
     collect_or_error,
@@ -249,6 +250,9 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 result = focus_target(str(pane_id or ""))
             self._json(200, {"ok": True, "result": result})
+        except DeliveryUnknown as exc:
+            self._json(409, {"ok": False, "error": str(exc), "stage": exc.stage,
+                             "delivery_state": "delivery_unknown", "retryable": False})
         except Exception as exc:  # noqa: BLE001
             logutil.note(f"{self.command} {parsed.path} 处理失败", exc)
             self._json(400, {"ok": False, "error": str(exc)})

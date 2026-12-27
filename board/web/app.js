@@ -538,12 +538,16 @@ async function sendMessage() {
       body: JSON.stringify({ pane_id: item.pane_id, text }),
     });
     const payload = await res.json();
+    if (payload.delivery_state === "delivery_unknown") {
+      setHint(payload.error, "err");
+      return;
+    }
     if (!res.ok || payload.ok === false) throw new Error(payload.error || `HTTP ${res.status}`);
     $("composer-input").value = "";
     autosize();
     setHint(`✓ 已发送 · ${payload.result?.path === "prompt" ? "已作为新输入提交" : "已模拟键盘输入"}`);
   } catch (err) {
-    setHint(`✗ 发送失败 · ${err.message}`, "err");
+    setHint(`请先检查原窗格再决定是否重发 · ${err.message}`, "err");
   } finally {
     state.sending = false;
     $("composer-input").disabled = false;
